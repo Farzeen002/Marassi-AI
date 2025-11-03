@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Yacht from "./models/Yacht.js";
+import ConversationMode from "./models/ConversationMode.js";
 import express from "express";
 import fetch from "node-fetch";
 import bodyParser from "body-parser";
@@ -57,61 +58,115 @@ app.post("/webhook", async (req, res) => {
   const messages = changes?.value?.messages;
   const metadata = changes?.value?.metadata;
 
-  if (messages && metadata) {
-    const msg = messages[0];
-    const from = msg.from;
-    let text = "";
+  if (!messages || !metadata) return res.sendStatus(200);
 
-    // 🎧 If user sends voice message
+  const msg = messages[0];
+  const from = msg.from;
+  console.log("📩 Message received from:", from);
+console.log("📩 Message text:", msg.text?.body);
+
+  const text = msg.text?.body?.trim() || "";
+
+  // ⭐ 1. Detect if message is from Marassi's OWN WhatsApp account
+  const marassiNumber = process.env.MARASSI_ADMIN_NUMBER; // e.g. "971500000000"
+  const isAdminMessage =
+    from === marassiNumber ||
+    from === process.env.TEST_ADMIN_NUMBER; // optional for sandbox testing
+
+  if (isAdminMessage && text.startsWith("@")) {
+    await handleAdminCommand(text);
+    return res.sendStatus(200);
+  }
+
+  // ⭐ 2. Check conversation mode
+  let convo = await ConversationMode.findOne({ userId: from });
+  if (!convo) convo = await ConversationMode.create({ userId: from, mode: "AI" });
+
+  if (convo.mode === "HUMAN") {
+    console.log(`🧍 Human mode active for ${from}. AI will not respond.`);
+    return res.sendStatus(200);
+  }
+
+  // ⭐ 3. Handle voice or text messages
   if (msg.type === "audio") {
-  const audioId = msg.audio.id;
-  const mediaUrl = await getMediaUrl(audioId);
+    const audioId = msg.audio.id;
+    const mediaUrl = await getMediaUrl(audioId);
+    let textMessage = "";
 
-  if (mediaUrl) {
-    text = await transcribeAudio(mediaUrl);
-    console.log(`🎧 Transcribed (${from}): ${text}`);
-  } else {
-    text = "Sorry, I couldn’t fetch your voice message.";
-  }
-
-  // 🧠 AI Reply
-  const aiReply = await generateMultilingualReply(text);
-  console.log("🤖 AI Reply:", aiReply);
-
-  try {
-    // 🔉 Generate voice reply
-    const audioFile = "./reply.mp3";
-    await generateVoiceReply(aiReply, audioFile);
-
-    // 📤 Upload and send voice reply
-    const mediaId = await uploadAudioToWhatsApp(audioFile);
-    if (mediaId) {
-      await sendAudioMessage(from, mediaId);
-      console.log("✅ Audio reply sent!");
+    if (mediaUrl) {
+      textMessage = await transcribeAudio(mediaUrl);
+      console.log(`🎧 Transcribed (${from}): ${textMessage}`);
     } else {
-      console.log("⚠️ Media upload failed — sending text fallback...");
-      await sendWhatsAppMessage(from, aiReply);
+      textMessage = "Sorry, I couldn’t fetch your voice message.";
     }
 
-    fs.unlinkSync(audioFile);
-  } catch (err) {
-    console.error("❌ Voice reply failed:", err.message);
-    console.log("💬 Sending text fallback instead.");
+    const aiReply = await generateMultilingualReply(textMessage);
+    console.log("🤖 AI Reply:", aiReply);
+
+    try {
+      const audioFile = "./reply.mp3";
+      await generateVoiceReply(aiReply, audioFile);
+
+      const mediaId = await uploadAudioToWhatsApp(audioFile);
+      if (mediaId) {
+        await sendAudioMessage(from, mediaId);
+        console.log("✅ Audio reply sent!");
+      } else {
+        console.log("⚠️ Media upload failed — sending text fallback...");
+        await sendWhatsAppMessage(from, aiReply);
+      }
+
+      fs.unlinkSync(audioFile);
+    } catch (err) {
+      console.error("❌ Voice reply failed:", err.message);
+      console.log("💬 Sending text fallback instead.");
+      await sendWhatsAppMessage(from, aiReply);
+    }
+  } else if (msg.type === "text") {
+    const aiReply = await generateMultilingualReply(text);
+    console.log("💬 AI Reply:", aiReply);
     await sendWhatsAppMessage(from, aiReply);
-  }
-}
-
-    // 💬 If user sends text message
-    else if (msg.type === "text") {
-      text = msg.text?.body || "";
-      const aiReply = await generateMultilingualReply(text);
-      console.log("💬 AI Reply:", aiReply);
-      await sendWhatsAppMessage(from, aiReply);
-    }
   }
 
   res.sendStatus(200);
 });
+
+// ✅ Handle Admin Commands
+async function handleAdminCommand(text) {
+  const [command, target] = text.split(" ");
+  if (!target) {
+    console.log("⚠️ Admin command missing target number.");
+    return;
+  }
+
+  const cleanNumber = target.replace(/\D/g, "");
+
+  if (command.toLowerCase() === "@human") {
+    await ConversationMode.updateOne(
+      { userId: cleanNumber },
+      { mode: "HUMAN", updatedAt: new Date() },
+      { upsert: true }
+    );
+    console.log(`🧍‍♂️ Switched ${cleanNumber} to HUMAN mode`);
+    await sendWhatsAppMessage(
+      process.env.MARASSI_ADMIN_NUMBER,
+      `✅ AI disabled for ${cleanNumber}. Human mode active.`
+    );
+  }
+
+  if (command.toLowerCase() === "@ai") {
+    await ConversationMode.updateOne(
+      { userId: cleanNumber },
+      { mode: "AI", updatedAt: new Date() },
+      { upsert: true }
+    );
+    console.log(`🤖 Switched ${cleanNumber} back to AI mode`);
+    await sendWhatsAppMessage(
+      process.env.MARASSI_ADMIN_NUMBER,
+      `✅ AI re-enabled for ${cleanNumber}.`
+    );
+  }
+}
 
 // ✅ Generate Multilingual Reply
 async function generateMultilingualReply(message) {
@@ -187,7 +242,6 @@ async function sendAudioMessage(to, mediaId) {
 async function uploadAudioToWhatsApp(filePath) {
   try {
     const url = `https://graph.facebook.com/v21.0/${process.env.PHONE_NUMBER_ID}/media`;
-
     const formData = new FormData();
     formData.append("file", fs.createReadStream(filePath));
     formData.append("messaging_product", "whatsapp");
@@ -247,12 +301,7 @@ async function transcribeAudio(mediaUrl) {
       }
     );
 
-    try {
-  fs.unlinkSync(audioFilePath);
-} catch (e) {
-  console.warn("⚠️ Audio file already deleted or missing:", e.message);
-}
-
+    fs.unlinkSync(tempFile);
 
     if (!hfRes.ok) {
       const errTxt = await hfRes.text();
@@ -267,10 +316,10 @@ async function transcribeAudio(mediaUrl) {
   }
 }
 
-// ✅ Generate Voice Reply using Hugging Face TTS
+// ✅ Generate Voice Reply using OpenAI TTS
 const openaiTTS = new OpenAI({
   apiKey: process.env.OPENAI_TTS_KEY || process.env.OPENAI_API_KEY,
-  baseURL: "https://api.openai.com/v1", // Force native OpenAI endpoint
+  baseURL: "https://api.openai.com/v1",
 });
 
 export async function generateVoiceReply(text, outputPath = "./reply.mp3") {
@@ -292,7 +341,6 @@ export async function generateVoiceReply(text, outputPath = "./reply.mp3") {
     throw error;
   }
 }
-
 
 // ✅ Start Server
 app.listen(3000, () => {
