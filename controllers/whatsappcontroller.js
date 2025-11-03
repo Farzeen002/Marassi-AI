@@ -17,6 +17,44 @@ export const handleIncomingMessage = async (req, res) => {
 
         if (userMessage.includes("hi") || userMessage.includes("hello")) {
           reply += "Would you like to see our available yachts?";
+          
+          // Send PDF brochure
+          await axios.post(
+            `https://graph.facebook.com/v20.0/${process.env.PHONE_NUMBER_ID}/messages`,
+            {
+              messaging_product: "whatsapp",
+              to: from,
+              text: { body: reply },
+            },
+            {
+              headers: {
+                Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
+                "Content-Type": "application/json",
+              },
+            }
+          );
+
+          // Send the PDF document
+          await axios.post(
+            `https://graph.facebook.com/v20.0/${process.env.PHONE_NUMBER_ID}/messages`,
+            {
+              messaging_product: "whatsapp",
+              to: from,
+              type: "document",
+              document: {
+                link: process.env.AZURE_PDF_FILENAME,
+                filename: "Royal.pdf"
+              }
+            },
+            {
+              headers: {
+                Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
+                "Content-Type": "application/json",
+              },
+            }
+          );
+          
+          return res.sendStatus(200);
         } else if (userMessage.includes("yacht")) {
           const availableYachts = yachts
             .filter(y => y.available)
